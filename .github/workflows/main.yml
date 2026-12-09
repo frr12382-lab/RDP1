@@ -157,12 +157,14 @@ jobs:
             Write-Host "[$(Get-Date -Format 'HH:mm:ss')] RDP active — متبقٍ $remain دقيقة"
             Start-Sleep -Seconds 300
           }
-
       # 7. تنظيف
       - name: Cleanup
         if: always()
         shell: pwsh
         run: |
           Get-Process ngrok -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" logout 2>$null
+          # التحقق من وجود الملف قبل محاولة تسجيل الخروج
+          if (Test-Path "$env:ProgramFiles\Tailscale\tailscale.exe") {
+            & "$env:ProgramFiles\Tailscale\tailscale.exe" logout 2>$null
+          }
           Write-Host "🧹 Cleaned up."
