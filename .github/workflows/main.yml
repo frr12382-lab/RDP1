@@ -1,0 +1,168 @@
+name: Direct RDP (Fast & Secure)
+
+on:
+  workflow_dispatch:
+    inputs:
+      connection_method:
+        description: 'اختر طريقة الاتصال (Tailscale أسرع، ngrok أسهل)'
+        required: true
+        default: 'tailscale'
+        type: choice
+        options:
+          - tailscale
+          - ngrok
+      minutes:
+        description: 'مدة الجلسة بالدقائق (الحد الأقصى 330)'
+        required: true
+        default: '330'
+
+concurrency:
+  group: direct-rdp
+  cancel-in-progress: false
+
+jobs:
+  rdp:
+    runs-on: windows-2022
+    timeout-minutes: 355
+    env:
+      RUSER: Aiqu1e
+      RPW: ${{ secrets.RDP_PASSWORD }}
+      MINUTES: ${{ inputs.minutes }}
+      CONNECTION_METHOD: ${{ inputs.connection_method }}
+      TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+      NGROK_AUTH_TOKEN: ${{ secrets.NGROK_AUTH_TOKEN }}
+
+    steps:
+      # 1. تفعيل RDP وتحسين الأداء
+      - name: Configure RDP & Performance Tweaks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                           -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "UserAuthentication" -Value 1 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "SecurityLayer" -Value 2 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "InteractiveDelay" -Value 0 -Force -Type DWord
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                           -Name "SelectTransport"  -Value 0 -Force -Type DWord
+          netsh int tcp set global autotuninglevel=normal        | Out-Null
+          netsh int tcp set global congestionprovider=ctcp      | Out-Null
+          netsh int tcp set global ecncapability=enabled        | Out-Null
+          Restart-Service TermService -Force -ErrorAction SilentlyContinue
+          Restart-Service UmRdpService -Force -ErrorAction SilentlyContinue
+
+      # 2. إنشاء المستخدم Aiqu1e
+      - name: Create User
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $u = $env:RUSER
+          $p = $env:RPW
+          if (-not $p) { throw "RDP_PASSWORD secret is missing" }
+          if (Get-LocalUser -Name $u -ErrorAction SilentlyContinue) {
+            Remove-LocalUser -Name $u
+          }
+          $sp = ConvertTo-SecureString $p -AsPlainText -Force
+          New-LocalUser -Name $u -Password $sp -AccountNeverExpires -PasswordNeverExpires -ErrorAction Stop
+          Add-LocalGroupMember -Group "Administrators" -Member $u
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $u
+          Write-Host "✅ User created: $u"
+
+      # 3. مسار Tailscale
+      - name: Setup Tailscale
+        if: env.CONNECTION_METHOD == 'tailscale'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force -ErrorAction SilentlyContinue
+          
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=$env:TAILSCALE_AUTH_KEY --hostname=gh-runner-$env:GITHUB_RUN_ID
+          
+          $tsIP = $null
+          for ($i = 0; $i -lt 12; $i++) {
+            Start-Sleep -Seconds 5
+            $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4 2>$null
+            if ($tsIP) { break }
+          }
+          if (-not $tsIP) { throw "Tailscale IP not assigned" }
+          "TAILSCALE_IP=$tsIP" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "::add-mask::$tsIP"
+          Write-Host "✅ Tailscale ready. IP: $tsIP (hidden)"
+
+      # 4. مسار ngrok
+      - name: Setup ngrok
+        if: env.CONNECTION_METHOD == 'ngrok'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = "$env:TEMP\ngrok.zip"
+          Invoke-WebRequest -Uri "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath "C:\ngrok" -Force
+          
+          & C:\ngrok\ngrok.exe config add-authtoken $env:NGROK_AUTH_TOKEN
+          Start-Process -FilePath "C:\ngrok\ngrok.exe" -ArgumentList "tcp 3389 --log=stdout" -RedirectStandardOutput "$env:TEMP\ngrok.log" -NoNewWindow
+          
+          $addr = $null
+          for ($i = 0; $i -lt 30; $i++) {
+            Start-Sleep -Seconds 2
+            try {
+              $t = Invoke-RestMethod -Uri "http://127.0.0.1:4040/api/tunnels" -TimeoutSec 5
+              if ($t.tunnels.Count -gt 0) {
+                $addr = ($t.tunnels[0].public_url -replace "^tcp://","")
+                break
+              }
+            } catch {}
+          }
+          if (-not $addr) { throw "ngrok failed to start" }
+          "NGROK_ADDR=$addr" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Host "::add-mask::$addr"
+          Write-Host "✅ ngrok ready. Address hidden."
+
+      # 5. عرض البيانات
+      - name: Display Connection Info
+        shell: pwsh
+        run: |
+          Write-Host ""
+          Write-Host "╔═══════════════════════════════════════════════╗"
+          Write-Host "║            ✅ RDP جاهز للاتصال                 ║"
+          Write-Host "╠═══════════════════════════════════════════════╣"
+          Write-Host "║  Username : $env:RUSER"
+          Write-Host "║  Password : (من الـ Secret RDP_PASSWORD)      ║"
+          Write-Host "║                                               ║"
+          if ($env:CONNECTION_METHOD -eq 'tailscale') {
+            Write-Host "║  🔗 Address : $env:TAILSCALE_IP               ║"
+            Write-Host "║     (تأكد من اتصال جهازك بشبكة Tailscale)     ║"
+          } else {
+            Write-Host "║  🔗 Address : $env:NGROK_ADDR                 ║"
+          }
+          Write-Host "╚═══════════════════════════════════════════════╝"
+          Write-Host ""
+
+      # 6. إبقاء الجلسة
+      - name: Keep Session Alive
+        shell: pwsh
+        run: |
+          $mins = [int]$env:MINUTES
+          if ($mins -gt 330) { $mins = 330 }
+          $end = (Get-Date).AddMinutes($mins)
+          while ((Get-Date) -lt $end) {
+            $remain = [math]::Round(($end - (Get-Date)).TotalMinutes)
+            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] RDP active — متبقٍ $remain دقيقة"
+            Start-Sleep -Seconds 300
+          }
+
+      # 7. تنظيف
+      - name: Cleanup
+        if: always()
+        shell: pwsh
+        run: |
+          Get-Process ngrok -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" logout 2>$null
+          Write-Host "🧹 Cleaned up."
